@@ -115,6 +115,11 @@ export function shouldRevalidate(expirationDate: Date): boolean {
 	return Math.random() < probabilityThreshold;
 }
 
+function isHardExpired(expirationDate: Date): boolean {
+	const expiration = expirationDate.getTime();
+	return Number.isNaN(expiration) || Date.now() - expiration >= STALE_WHILE_REVALIDATE_IN_MS;
+}
+
 // InMemoryCryptoKeyCache uses workers memory to cache CryptoKey without serialisation
 // Note it's up only until the worker is reloaded
 // There is no lifetime guarantee
@@ -138,6 +143,10 @@ export class InMemoryCryptoKeyCache {
 
 		const cachedValue = InMemoryCryptoKeyCache.store.get(prefixedKey);
 		if (cachedValue) {
+			if (isHardExpired(cachedValue.expiration)) {
+				this.ctx.metrics.cacheRefreshed.inc({ cache: CacheType.IN_MEMORY_CRYPTO_KEY_CACHE });
+				return refreshCache();
+			}
 			this.ctx.waitUntil(
 				(() => {
 					const expiration = new Date(cachedValue.expiration.getTime());
@@ -173,6 +182,10 @@ export class InMemoryCache implements ReadableCache {
 
 		const cachedValue = InMemoryCache.store.get(key);
 		if (cachedValue) {
+			if (isHardExpired(cachedValue.expiration)) {
+				this.ctx.metrics.cacheRefreshed.inc({ cache: CacheType.IN_MEMORY_CACHE });
+				return refreshCache();
+			}
 			this.ctx.waitUntil(
 				(() => {
 					const expiration = new Date(cachedValue.expiration.getTime());
@@ -220,13 +233,20 @@ export class APICache implements ReadableCache {
 
 		const cachedValue = await cache.match(request);
 		if (cachedValue) {
+			const expirationWithRevalidate = new Date(cachedValue.headers.get('x-expires') ?? Date.now());
+			const expiration = new Date(
+				expirationWithRevalidate.getTime() - STALE_WHILE_REVALIDATE_IN_MS
+			);
+			if (isHardExpired(expiration)) {
+				await cachedValue.body?.cancel();
+				this.ctx.metrics.cacheRefreshed.inc({
+					cache: CacheType.API_CACHE,
+					cacheKey: this.cacheKey,
+				});
+				return refreshCache();
+			}
 			this.ctx.waitUntil(
 				(() => {
-					const now = Date.now();
-					const expirationWithRevalidate = new Date(cachedValue.headers.get('x-expires') ?? now);
-					const expiration = new Date(
-						expirationWithRevalidate.getTime() - STALE_WHILE_REVALIDATE_IN_MS
-					);
 					if (shouldRevalidate(expiration)) {
 						this.ctx.metrics.cacheRefreshed.inc({
 							cache: CacheType.API_CACHE,
